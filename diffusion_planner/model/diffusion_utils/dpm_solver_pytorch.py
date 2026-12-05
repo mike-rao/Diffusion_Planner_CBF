@@ -499,7 +499,7 @@ class DPM_Solver:
         if self.cfg.cbf.lqr_cbf:
             X_opt, min_sep = self._apply_lqr_cbf(x, inputs, neighbor_dims, valid_mask, t)
         elif self.cfg.cbf.mpc_cbf:
-            X_opt = self._apply_mpc_cbf(x, inputs, neighbor_dims, neighbor_mask)
+            X_opt, min_sep = self._apply_mpc_cbf(x, inputs, neighbor_dims, neighbor_mask)
         else:
             raise NotImplementedError(
                 "No CBF method selected; expected cfg.cbf.lqr_cbf or cfg.cbf.mpc_cbf to be True."
@@ -576,12 +576,18 @@ class DPM_Solver:
         return X_opt, min_sep
 
     def _apply_mpc_cbf(self, x, inputs, neighbor_dims, neighbor_mask):
-        """MPC CBF safety filter. Returns X_opt ([B, P, H, 4]).
+        """MPC CBF safety filter. Returns (X_opt [B,P,H,4], min_sep).
 
         Handles its own set_latest_action side effect for the action_replay_controller.
+        Intervention frequency / |a*-a_nom| are N/A for MPC (no LQR accel loop);
+        traj deviation, solver failures, and planned clearance are logged.
         """
         from diffusion_planner.safety.mpc_cbf.mpc import get_mpc_cbf
         from nuplan.planning.simulation.controller.tracker.action_replay_tracker import set_latest_action
+        from diffusion_planner.safety.metrics_logger import (
+            get_metrics_logger,
+            min_capsule_separation_traj,
+        )
 
         mpc_horizon = getattr(self.cfg.cbf, 'mpc_horizon', 80)
         mpc = get_mpc_cbf(
@@ -609,7 +615,8 @@ class DPM_Solver:
         X_opt = x.copy()  # [B P H 4]
 
         # Splice: replace first mpc_horizon+1 steps, keep nominal for the rest
-        if solve_info['status'] != 'Solve_Succeeded':
+        solver_ok = solve_info['status'] == 'Solve_Succeeded'
+        if not solver_ok:
             print(f"solve_info['status']: {solve_info['status']}", flush=True)
 
         # Store first-step action for action_replay_controller
@@ -617,7 +624,28 @@ class DPM_Solver:
         sr_opt = float(U_ego_opt[0, 0])
         accel_opt = float(U_ego_opt[0, 1])
         set_latest_action(np.array([accel_opt, sr_opt]))
-        return X_opt
+
+        # Planned clearance on corrected ego + neighbors
+        valid = ~neighbor_mask.bool().cpu().numpy() if hasattr(neighbor_mask, 'bool') else ~np.asarray(neighbor_mask, dtype=bool)
+        if isinstance(valid, np.ndarray) and valid.ndim > 1:
+            valid = valid.reshape(-1)
+        nei_idx = np.where(valid)[0] if isinstance(valid, np.ndarray) else []
+        min_sep = None
+        try:
+            if len(nei_idx):
+                dims = neighbor_dims.cpu().numpy() if hasattr(neighbor_dims, 'cpu') else np.asarray(neighbor_dims)
+                trajs = np.concatenate([X_opt[0, 0:1], X_opt[0, 1:][nei_idx]], axis=0)
+                nei_sizes = [(float(dims[i, 0]), float(dims[i, 1])) for i in nei_idx]
+                min_sep = min_capsule_separation_traj(trajs, nei_sizes)
+            get_metrics_logger().record_filter_diagnostics(
+                n_critical_agents=None,  # N/A for MPC (no selective will_collide)
+                solver_failed=not solver_ok,
+                slack_used=False,
+            )
+        except Exception:
+            pass
+
+        return X_opt, min_sep
 
     def model_fn(self, x, t):
         """

@@ -646,6 +646,7 @@ class LQRTrackerCBF:
         global_status = 'Solve_Succeeded'
         t_ego_lqr_setup = time.perf_counter() - _ts
         call_min_gap = float('inf')
+        n_solver_failures = 0
 
         n_steps = 1 if self.one_step else H - 1
         for k in range(n_steps):
@@ -789,15 +790,17 @@ class LQRTrackerCBF:
                 nbr_accel_des=nbr_a_des_arr,
             )
 
-            if 'Succeeded' not in status and 'Success' not in status:
+            solver_failed = 'Succeeded' not in status and 'Success' not in status
+            if solver_failed:
                 global_status = status
+                n_solver_failures += 1
                 print(f"QP failed at k={k}: {status}")
 
             t_cbf_qp += time.perf_counter() - _ts
 
             n_slack_total += n_slack
 
-            # Metrics: intervention (a* vs a_nom) + min capsule gap at this state
+            # Metrics: intervention, correction magnitude, clearance, slack, solver
             step_min_gap = None
             if neighbors_current:
                 gaps = []
@@ -816,6 +819,8 @@ class LQRTrackerCBF:
                     a_opt=a_opt,
                     min_gap=step_min_gap,
                     is_first_horizon_step=(k == 0),
+                    slack_active=(n_slack > 0),
+                    solver_failed=solver_failed,
                 )
             except Exception:
                 pass
@@ -910,10 +915,23 @@ class LQRTrackerCBF:
         from nuplan.planning.simulation.controller.tracker.action_replay_tracker import set_latest_action
         set_latest_action(u_hist[0, 0])  # [2] (accel, steering_rate)
 
-        # Stash min gap for apply_cbf metrics (optional attribute; read once)
+        # Stash metrics for apply_cbf / diagnostics
         self._last_min_separation_m = (
             None if not np.isfinite(call_min_gap) else float(call_min_gap)
         )
+        n_critical = (
+            int(np.sum(will_collide)) if will_collide is not None else None
+        )
+        self._last_n_critical_agents = n_critical
+        self._last_solver_failures = n_solver_failures
+        self._last_slack_steps = int(n_slack_total)
+        try:
+            from diffusion_planner.safety.metrics_logger import get_metrics_logger
+            get_metrics_logger().record_filter_diagnostics(
+                n_critical_agents=n_critical,
+            )
+        except Exception:
+            pass
 
         return x_opt[None], u_hist, global_status
 

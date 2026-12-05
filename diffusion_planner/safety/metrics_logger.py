@@ -1,15 +1,19 @@
 """
 Week-5 safety metrics logger (side-effect free).
 
-Logs per planner call (JSONL) and per-scenario summaries:
-  - intervention_frequency: fraction of filter horizon steps with |a* - a_nom| > eps
-  - trajectory_deviation: ADE/FDE between nominal ego traj and CBF-corrected traj
-  - minimum_separation: min capsule surface gap to any neighbor (meters)
-  - runtime: wall-clock seconds, split into diffusion vs filter
+Per planner call (JSONL) + per-scenario summaries.
+
+Semantics:
+  - null  = not applicable (no filter path for this method), OR missing/undefined
+  - 0.0   = measured true zero (filter ran; metric applies)
+  - filter_enabled=false ⇒ intervention / correction magnitude / traj deviation /
+    critical agents / slack / solver failures / constraint violations are null.
+  - min_separation_m still applies without a filter (planned capsule clearance).
+  - runtime_filter_s is null when no filter; 0.0 only if filter ran with ~0 time.
 
 Enable/disable via env:
-  PC_DIFFUSER_METRICS=0          # disable
-  PC_DIFFUSER_METRICS_DIR=/path  # output directory (default: <PROJECT_ROOT>/metrics_logs)
+  PC_DIFFUSER_METRICS=0
+  PC_DIFFUSER_METRICS_DIR=/path   (default: <PROJECT_ROOT>/metrics_logs)
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,11 +35,10 @@ from diffusion_planner.safety.mpc_cbf.vehicle_params import (
     REAR_AXLE_TO_CENTER,
 )
 
-_ACCEL_EPS = 1e-3  # m/s^2 — treat smaller |a*-a_nom| as no intervention
+_ACCEL_EPS = 1e-3  # m/s^2
 
 
 def _segment_distance_sq(p1, p2, q1, q2) -> float:
-    """Squared distance between two 2D line segments (numpy)."""
     u = p2 - p1
     v = q2 - q1
     w = p1 - q1
@@ -66,11 +69,7 @@ def capsule_gap(
     nbr_width=EGO_WIDTH,
     ego_from_rear=True,
 ) -> float:
-    """Surface-to-surface capsule gap (positive = separated).
-
-    ego_xyh / nbr_xyh: (x, y, heading). Ego pose is rear-axle by default
-    (nuPlan / diffusion-planner convention); neighbors are geometric centers.
-    """
+    """Signed capsule surface gap (m). Positive = separated, negative = overlap."""
     ex, ey, eh = ego_xyh
     if ego_from_rear:
         ex = ex + REAR_AXLE_TO_CENTER * np.cos(eh)
@@ -93,11 +92,7 @@ def min_capsule_separation_traj(
     trajs: np.ndarray,
     nei_sizes: Optional[List] = None,
 ) -> float:
-    """Min capsule gap over ego+neighbor planned trajectories.
-
-    trajs: [P, H, 4] with (x, y, cos, sin); index 0 = ego.
-    nei_sizes: optional list of (length, width) for neighbors.
-    """
+    """Min signed capsule gap over ego+neighbor planned trajectories [P,H,4]."""
     P, H, _ = trajs.shape
     if P < 2:
         return float("inf")
@@ -119,7 +114,6 @@ def min_capsule_separation_traj(
 
 
 def ego_traj_deviation(nominal: np.ndarray, corrected: np.ndarray) -> Dict[str, float]:
-    """ADE / FDE between ego trajectories in (x, y, cos, sin) form [H, 4]."""
     nom = np.asarray(nominal)[..., :2]
     cor = np.asarray(corrected)[..., :2]
     d = np.linalg.norm(nom - cor, axis=-1)
@@ -132,17 +126,26 @@ def ego_traj_deviation(nominal: np.ndarray, corrected: np.ndarray) -> Dict[str, 
 
 @dataclass
 class _CallAccum:
-    """Accumulators for one planner call."""
     intervention_steps: int = 0
     intervention_total: int = 0
     first_step_intervened: bool = False
+    correction_abs_sum: float = 0.0
+    correction_abs_max: float = 0.0
+    first_step_correction_abs: Optional[float] = None
     min_separation_m: float = float("inf")
-    traj_deviation_ade_m: float = 0.0
-    traj_deviation_fde_m: float = 0.0
-    traj_deviation_max_m: float = 0.0
+    traj_deviation_ade_m: Optional[float] = None
+    traj_deviation_fde_m: Optional[float] = None
+    traj_deviation_max_m: Optional[float] = None
     filter_time_s: float = 0.0
     cbf_applications: int = 0
     saw_filter: bool = False
+    # Filter diagnostics (LQR-CBF / MPC)
+    n_critical_agents: Optional[int] = None
+    slack_steps: int = 0
+    solver_failures: int = 0
+    constraint_violations: int = 0  # horizon steps with h < 0 (penetration)
+    has_accel_loop: bool = False  # True when LQR horizon steps were logged
+    has_diagnostics: bool = False
 
 
 @dataclass
@@ -150,15 +153,26 @@ class _ScenarioAccum:
     token: str = ""
     method: str = ""
     n_calls: int = 0
+    n_filter_calls: int = 0
     intervention_steps: int = 0
     intervention_total: int = 0
     first_step_intervened_calls: int = 0
+    correction_abs_sum: float = 0.0
+    correction_abs_count: int = 0
+    correction_abs_max: float = 0.0
     min_separation_m: float = float("inf")
     traj_dev_ade_sum: float = 0.0
     traj_dev_fde_sum: float = 0.0
+    n_traj_dev: int = 0
     runtime_total_s: float = 0.0
     runtime_diffusion_s: float = 0.0
     runtime_filter_s: float = 0.0
+    n_filter_runtime: int = 0
+    critical_agents_sum: int = 0
+    n_critical_logged: int = 0
+    slack_steps_sum: int = 0
+    solver_failures_sum: int = 0
+    constraint_violations_sum: int = 0
     call_records: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -223,21 +237,56 @@ class SafetyMetricsLogger:
         a_opt: float,
         min_gap: Optional[float] = None,
         is_first_horizon_step: bool = False,
+        slack_active: bool = False,
+        solver_failed: bool = False,
     ):
-        """Called once per LQR-CBF horizon step."""
+        """One LQR-CBF (or similar) horizon step."""
         if not self.enabled or self._call is None:
             return
         with self._lock:
             c = self._call
             c.saw_filter = True
+            c.has_accel_loop = True
+            c.has_diagnostics = True
             c.intervention_total += 1
-            intervened = abs(float(a_opt) - float(a_des)) > _ACCEL_EPS
+            da = abs(float(a_opt) - float(a_des))
+            c.correction_abs_sum += da
+            c.correction_abs_max = max(c.correction_abs_max, da)
+            intervened = da > _ACCEL_EPS
             if intervened:
                 c.intervention_steps += 1
-            if is_first_horizon_step and intervened:
-                c.first_step_intervened = True
+            if is_first_horizon_step:
+                c.first_step_correction_abs = da
+                if intervened:
+                    c.first_step_intervened = True
             if min_gap is not None and np.isfinite(min_gap):
                 c.min_separation_m = min(c.min_separation_m, float(min_gap))
+                if float(min_gap) < 0.0:
+                    c.constraint_violations += 1
+            if slack_active:
+                c.slack_steps += 1
+            if solver_failed:
+                c.solver_failures += 1
+
+    def record_filter_diagnostics(
+        self,
+        n_critical_agents: Optional[int] = None,
+        solver_failed: bool = False,
+        slack_used: bool = False,
+    ):
+        """Call-level diagnostics (e.g. after MPC solve or LQR tracker return)."""
+        if not self.enabled or self._call is None:
+            return
+        with self._lock:
+            c = self._call
+            c.saw_filter = True
+            c.has_diagnostics = True
+            if n_critical_agents is not None:
+                c.n_critical_agents = int(n_critical_agents)
+            if solver_failed:
+                c.solver_failures += 1
+            if slack_used:
+                c.slack_steps += 1
 
     def record_cbf_application(
         self,
@@ -246,7 +295,7 @@ class SafetyMetricsLogger:
         filter_time_s: float,
         min_separation_m: Optional[float] = None,
     ):
-        """Called after each apply_cbf (may be multiple times per planner call)."""
+        """After each apply_cbf (may run multiple times per planner call)."""
         if not self.enabled or self._call is None:
             return
         with self._lock:
@@ -255,7 +304,6 @@ class SafetyMetricsLogger:
             c.cbf_applications += 1
             c.filter_time_s += float(filter_time_s)
             dev = ego_traj_deviation(nominal_ego, corrected_ego)
-            # Keep the last (final denoising step) deviation as the call's value.
             c.traj_deviation_ade_m = dev["traj_deviation_ade_m"]
             c.traj_deviation_fde_m = dev["traj_deviation_fde_m"]
             c.traj_deviation_max_m = dev["traj_deviation_max_m"]
@@ -263,7 +311,6 @@ class SafetyMetricsLogger:
                 c.min_separation_m = min(c.min_separation_m, float(min_separation_m))
 
     def record_planned_min_separation(self, min_separation_m: float):
-        """For methods without CBF: min gap on the planned trajectories."""
         if not self.enabled or self._call is None:
             return
         if not np.isfinite(min_separation_m):
@@ -288,35 +335,87 @@ class SafetyMetricsLogger:
                 return None
             total = time.perf_counter() - self._call_t0
             c = self._call
-            filter_s = c.filter_time_s
-            # Diffusion ≈ remainder of the planner forward (includes preprocess).
-            diffusion_s = max(0.0, total - filter_s)
-            interven_rate = (
-                c.intervention_steps / c.intervention_total
-                if c.intervention_total > 0
-                else 0.0
+            filter_on = c.saw_filter
+            filter_s = c.filter_time_s if filter_on else None
+            diffusion_s = (
+                max(0.0, total - c.filter_time_s) if filter_on else total
             )
             min_sep = (
                 None if not np.isfinite(c.min_separation_m) else c.min_separation_m
             )
+
+            if filter_on and c.has_accel_loop and c.intervention_total > 0:
+                interven_freq: Optional[float] = (
+                    c.intervention_steps / c.intervention_total
+                )
+                corr_mean: Optional[float] = (
+                    c.correction_abs_sum / c.intervention_total
+                )
+                corr_max: Optional[float] = c.correction_abs_max
+                first_corr = c.first_step_correction_abs
+                first_intervened: Optional[bool] = bool(c.first_step_intervened)
+                interv_steps: Optional[int] = c.intervention_steps
+                interv_total: Optional[int] = c.intervention_total
+            else:
+                # No accel-loop filter (vanilla / guidance / safe_diffuser / MPC-only)
+                interven_freq = None
+                corr_mean = None
+                corr_max = None
+                first_corr = None
+                first_intervened = None
+                interv_steps = None
+                interv_total = None
+
+            if filter_on:
+                traj_ade = c.traj_deviation_ade_m
+                traj_fde = c.traj_deviation_fde_m
+                traj_max = c.traj_deviation_max_m
+            else:
+                traj_ade = traj_fde = traj_max = None
+
+            if filter_on and c.has_diagnostics:
+                n_crit = c.n_critical_agents  # may still be None (MPC)
+                slack_steps = (
+                    c.slack_steps if c.has_accel_loop else None
+                )
+                solver_failures = c.solver_failures
+                constraint_violations = (
+                    c.constraint_violations if c.has_accel_loop else None
+                )
+            else:
+                # No filter, or filter without diagnostics hooks
+                n_crit = slack_steps = solver_failures = constraint_violations = None
+
             record = {
                 "type": "planner_call",
                 "scenario_token": self._token,
                 "method": self._method,
                 "sim_step": self._sim_step,
-                "filter_enabled": c.saw_filter,
-                "cbf_applications": c.cbf_applications,
-                "intervention_steps": c.intervention_steps,
-                "intervention_horizon_steps": c.intervention_total,
-                "intervention_frequency": interven_rate,
-                "first_step_intervened": bool(c.first_step_intervened),
-                "traj_deviation_ade_m": c.traj_deviation_ade_m,
-                "traj_deviation_fde_m": c.traj_deviation_fde_m,
-                "traj_deviation_max_m": c.traj_deviation_max_m,
+                "filter_enabled": filter_on,
+                "cbf_applications": c.cbf_applications if filter_on else None,
+                # Intervention
+                "intervention_steps": interv_steps,
+                "intervention_horizon_steps": interv_total,
+                "intervention_frequency": interven_freq,
+                "first_step_intervened": first_intervened,
+                "correction_magnitude_mean_mps2": corr_mean,
+                "correction_magnitude_max_mps2": corr_max,
+                "first_step_correction_abs_mps2": first_corr,
+                # Trajectory deviation
+                "traj_deviation_ade_m": traj_ade,
+                "traj_deviation_fde_m": traj_fde,
+                "traj_deviation_max_m": traj_max,
+                # Clearance (always applicable when computable)
                 "min_separation_m": min_sep,
+                # Runtime
                 "runtime_total_s": total,
                 "runtime_diffusion_s": diffusion_s,
                 "runtime_filter_s": filter_s,
+                # Filter diagnostics
+                "n_critical_agents": n_crit,
+                "slack_steps": slack_steps,
+                "solver_failures": solver_failures,
+                "constraint_violations": constraint_violations,
             }
             self._append_jsonl(self._calls_path, record)
 
@@ -324,19 +423,39 @@ class SafetyMetricsLogger:
                 self._scenario = _ScenarioAccum(token=self._token, method=self._method)
             s = self._scenario
             s.n_calls += 1
-            s.intervention_steps += c.intervention_steps
-            s.intervention_total += c.intervention_total
-            if c.first_step_intervened:
-                s.first_step_intervened_calls += 1
-            if min_sep is not None:
-                s.min_separation_m = min(s.min_separation_m, min_sep)
-            s.traj_dev_ade_sum += c.traj_deviation_ade_m
-            s.traj_dev_fde_sum += c.traj_deviation_fde_m
             s.runtime_total_s += total
             s.runtime_diffusion_s += diffusion_s
-            s.runtime_filter_s += filter_s
-            s.call_records.append(record)
+            if min_sep is not None:
+                s.min_separation_m = min(s.min_separation_m, min_sep)
 
+            if filter_on:
+                s.n_filter_calls += 1
+                if filter_s is not None:
+                    s.runtime_filter_s += filter_s
+                    s.n_filter_runtime += 1
+                if interv_total is not None:
+                    s.intervention_steps += c.intervention_steps
+                    s.intervention_total += c.intervention_total
+                    s.correction_abs_sum += c.correction_abs_sum
+                    s.correction_abs_count += c.intervention_total
+                    s.correction_abs_max = max(s.correction_abs_max, c.correction_abs_max)
+                if first_intervened:
+                    s.first_step_intervened_calls += 1
+                if traj_ade is not None:
+                    s.traj_dev_ade_sum += traj_ade
+                    s.traj_dev_fde_sum += float(traj_fde or 0.0)
+                    s.n_traj_dev += 1
+                if n_crit is not None:
+                    s.critical_agents_sum += n_crit
+                    s.n_critical_logged += 1
+                if slack_steps is not None:
+                    s.slack_steps_sum += slack_steps
+                if solver_failures is not None:
+                    s.solver_failures_sum += solver_failures
+                if constraint_violations is not None:
+                    s.constraint_violations_sum += constraint_violations
+
+            s.call_records.append(record)
             self._sim_step += 1
             self._call = None
             self._call_t0 = None
@@ -354,27 +473,57 @@ class SafetyMetricsLogger:
             self._scenario = None
             return
         n = s.n_calls
+        has_filter = s.n_filter_calls > 0
+        has_accel = s.intervention_total > 0
+
         summary = {
             "type": "scenario_summary",
             "scenario_token": s.token,
             "method": s.method,
             "n_planner_calls": n,
+            "n_filter_calls": s.n_filter_calls,
             "intervention_frequency": (
-                s.intervention_steps / s.intervention_total
-                if s.intervention_total > 0
-                else 0.0
+                s.intervention_steps / s.intervention_total if has_accel else None
             ),
-            "first_step_intervention_rate": s.first_step_intervened_calls / n,
-            "traj_deviation_ade_m_mean": s.traj_dev_ade_sum / n,
-            "traj_deviation_fde_m_mean": s.traj_dev_fde_sum / n,
+            "first_step_intervention_rate": (
+                s.first_step_intervened_calls / s.n_filter_calls
+                if has_filter and has_accel
+                else None
+            ),
+            "correction_magnitude_mean_mps2": (
+                s.correction_abs_sum / s.correction_abs_count
+                if s.correction_abs_count > 0
+                else None
+            ),
+            "correction_magnitude_max_mps2": (
+                s.correction_abs_max if s.correction_abs_count > 0 else None
+            ),
+            "traj_deviation_ade_m_mean": (
+                s.traj_dev_ade_sum / s.n_traj_dev if s.n_traj_dev > 0 else None
+            ),
+            "traj_deviation_fde_m_mean": (
+                s.traj_dev_fde_sum / s.n_traj_dev if s.n_traj_dev > 0 else None
+            ),
             "min_separation_m": (
                 None if not np.isfinite(s.min_separation_m) else s.min_separation_m
             ),
             "runtime_total_s_mean": s.runtime_total_s / n,
             "runtime_diffusion_s_mean": s.runtime_diffusion_s / n,
-            "runtime_filter_s_mean": s.runtime_filter_s / n,
-            "runtime_total_s_sum": s.runtime_total_s,
-            "runtime_filter_s_sum": s.runtime_filter_s,
+            "runtime_filter_s_mean": (
+                s.runtime_filter_s / s.n_filter_runtime
+                if s.n_filter_runtime > 0
+                else None
+            ),
+            "n_critical_agents_mean": (
+                s.critical_agents_sum / s.n_critical_logged
+                if s.n_critical_logged > 0
+                else None
+            ),
+            "slack_steps_sum": s.slack_steps_sum if has_filter else None,
+            "solver_failures_sum": s.solver_failures_sum if has_filter else None,
+            "constraint_violations_sum": (
+                s.constraint_violations_sum if has_accel else None
+            ),
         }
         self._append_jsonl(self._summary_path, summary)
         self._scenario = None
