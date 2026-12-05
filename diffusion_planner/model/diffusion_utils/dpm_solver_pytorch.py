@@ -467,6 +467,10 @@ class DPM_Solver:
         return x0
 
     def apply_cbf(self, x_normed, t):
+        import time as _time
+        from diffusion_planner.safety.metrics_logger import get_metrics_logger
+
+        t_filter0 = _time.perf_counter()
         dev = x_normed.device
 
         # 1. Get global normalizers and inputs
@@ -484,20 +488,33 @@ class DPM_Solver:
         # Normalize heading vectors
         x[..., 2:] /= x[..., 2:].norm(dim=-1, keepdim=True)
         x = x.cpu().numpy()
+        x_nominal = x.copy()
 
         # 3. Shared neighbor metadata, then dispatch to the selected safety method.
         neighbor_dims = inputs["neighbor_agents_past"][0, :, -1, [7, 6]]  # [P-1, 2] (length, width)
         neighbor_mask = inputs["neighbor_current_mask"][0]  # [P-1], False = occupied/valid
         valid_mask = ~neighbor_mask.bool()  # [P-1], True = valid/existing neighbor
 
+        min_sep = None
         if self.cfg.cbf.lqr_cbf:
-            X_opt = self._apply_lqr_cbf(x, inputs, neighbor_dims, valid_mask, t)
+            X_opt, min_sep = self._apply_lqr_cbf(x, inputs, neighbor_dims, valid_mask, t)
         elif self.cfg.cbf.mpc_cbf:
             X_opt = self._apply_mpc_cbf(x, inputs, neighbor_dims, neighbor_mask)
         else:
             raise NotImplementedError(
                 "No CBF method selected; expected cfg.cbf.lqr_cbf or cfg.cbf.mpc_cbf to be True."
             )
+
+        filter_time = _time.perf_counter() - t_filter0
+        try:
+            get_metrics_logger().record_cbf_application(
+                nominal_ego=x_nominal[0, 0],
+                corrected_ego=X_opt[0, 0],
+                filter_time_s=filter_time,
+                min_separation_m=min_sep,
+            )
+        except Exception:
+            pass
 
         x_corrected = torch.from_numpy(X_opt).float().to(dev)
 
@@ -508,7 +525,7 @@ class DPM_Solver:
         return x_corrected_normed
 
     def _apply_lqr_cbf(self, x, inputs, neighbor_dims, valid_mask, t):
-        """LQR-tracker CBF safety filter. Returns X_opt ([B, P, H, 4])."""
+        """LQR-tracker CBF safety filter. Returns (X_opt [B,P,H,4], min_sep)."""
         from diffusion_planner.safety.pc_diffuser.lqr_tracker_cbf_modular import get_lqr_cbf_tracker
 
         max_neighbors = 10
@@ -555,7 +572,8 @@ class DPM_Solver:
 
         X_opt = x.copy()
         X_opt[:, x_indices] = X_opt_filtered
-        return X_opt
+        min_sep = getattr(tracker, "_last_min_separation_m", None)
+        return X_opt, min_sep
 
     def _apply_mpc_cbf(self, x, inputs, neighbor_dims, neighbor_mask):
         """MPC CBF safety filter. Returns X_opt ([B, P, H, 4]).

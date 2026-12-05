@@ -105,6 +105,26 @@ class DiffusionPlanner(AbstractPlanner):
             self.video_dir = Path(PROJECT_ROOT) / 'fig' / self._vis.dir
             self.video_dir.mkdir(exist_ok=True, parents=True)
 
+        # Week-5 metrics: method name from vis.dir (scripts set reactive/<method>)
+        self._metrics_method = self._infer_metrics_method()
+        self._metrics_token = None
+
+    def _infer_metrics_method(self) -> str:
+        vis_dir = getattr(self._vis, "dir", "") or ""
+        if vis_dir:
+            return Path(vis_dir).name
+        cfg = self._config
+        cbf = getattr(cfg, "cbf", None)
+        if cbf is not None and getattr(cbf, "enabled", False):
+            if getattr(cbf, "lqr_cbf", False):
+                return "pc_diffuser"
+            if getattr(cbf, "mpc_cbf", False):
+                return "mpc_cbf"
+        sd = getattr(cfg, "safe_diffuser", None)
+        if sd is not None and getattr(sd, "enabled", False):
+            return "safe_diffuser"
+        return "vanilla"
+
     def name(self) -> str:
         """
         Inherited.
@@ -215,6 +235,20 @@ class DiffusionPlanner(AbstractPlanner):
 
     def _run_planning_once(self, current_input: PlannerInput):
         import time
+        from diffusion_planner.safety.metrics_logger import (
+            get_metrics_logger,
+            min_capsule_separation_traj,
+        )
+
+        metrics = get_metrics_logger()
+        token = getattr(self._scenario, "token", None) or "unknown"
+        if token != self._metrics_token:
+            if self._metrics_token is not None:
+                metrics.end_scenario()
+            metrics.begin_scenario(token, method=self._metrics_method)
+            self._metrics_token = token
+
+        metrics.begin_planner_call(sim_step=self._sim_step)
 
         step_start = time.time()
         if torch.cuda.is_available():
@@ -237,6 +271,30 @@ class DiffusionPlanner(AbstractPlanner):
 
         ego_state = current_input.history.ego_states[-1]
 
+        # For methods without CBF logging, still record planned min capsule separation.
+        try:
+            cbf = getattr(self._config, "cbf", None)
+            cbf_on = bool(cbf is not None and getattr(cbf, "enabled", False))
+            if not cbf_on:
+                pred = outputs["prediction"][0].detach().cpu().numpy()  # [P, T, 4]
+                unnorm = self.observation_normalizer.inverse(inputs)
+                valid = ~inputs["neighbor_current_mask"][0].bool().cpu().numpy()
+                dims = unnorm["neighbor_agents_past"][0, :, -1, [7, 6]].cpu().numpy()
+                nei_idx = np.where(valid)[0]
+                if len(nei_idx):
+                    trajs = np.concatenate(
+                        [pred[0:1], pred[1:][nei_idx]], axis=0
+                    )
+                    nei_sizes = [(float(dims[i, 0]), float(dims[i, 1])) for i in nei_idx]
+                    metrics.record_planned_min_separation(
+                        min_capsule_separation_traj(trajs, nei_sizes)
+                    )
+                else:
+                    metrics.record_planned_min_separation(float("inf"))
+        except Exception:
+            pass
+
+        metrics.end_planner_call()
 
         output_trajectories = outputs['prediction'][:, 0, :, :].detach().cpu().numpy().astype(np.float64)  # [B, P, T, 4] -> [B, T, 4]
                     
@@ -465,6 +523,13 @@ class DiffusionPlanner(AbstractPlanner):
         """
         Called at the end of each scenario
         """
+        try:
+            from diffusion_planner.safety.metrics_logger import get_metrics_logger
+            get_metrics_logger().end_scenario()
+            self._metrics_token = None
+        except Exception:
+            pass
+
         # Reset planning step counter for diversity visualization
         global _planning_step, scenario_counter
         _planning_step = 0

@@ -17,6 +17,8 @@ exp/
 cache/
 checkpoints/model.pth
 debug/
+metrics_logs/
+fig/
 
 # ignored files
 requirements_torch.txt

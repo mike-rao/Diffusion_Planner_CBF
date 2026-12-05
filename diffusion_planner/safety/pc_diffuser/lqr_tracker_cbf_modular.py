@@ -12,7 +12,10 @@ LQRTrackerCBF:  composes the standalone LQRTracker + CBFAccelFilter, with its
 """
 
 import casadi as ca
-from debug.visualize_cbf_gradients import frame_buffer
+try:
+    from debug.visualize_cbf_gradients import frame_buffer  # optional local viz helper
+except ImportError:
+    frame_buffer = None
 import numpy as np
 import torch
 import time
@@ -642,6 +645,7 @@ class LQRTrackerCBF:
         n_slack_total = 0
         global_status = 'Solve_Succeeded'
         t_ego_lqr_setup = time.perf_counter() - _ts
+        call_min_gap = float('inf')
 
         n_steps = 1 if self.one_step else H - 1
         for k in range(n_steps):
@@ -793,6 +797,29 @@ class LQRTrackerCBF:
 
             n_slack_total += n_slack
 
+            # Metrics: intervention (a* vs a_nom) + min capsule gap at this state
+            step_min_gap = None
+            if neighbors_current:
+                gaps = []
+                for nx, ny, nh, nhs, nr in neighbors_current:
+                    gaps.append(self._cbf._compute_barrier(
+                        ego_x, ego_y, ego_heading, ego_v, nx, ny, nh, nhs, nr
+                    ))
+                if gaps:
+                    step_min_gap = float(min(gaps))
+                    if step_min_gap < call_min_gap:
+                        call_min_gap = step_min_gap
+            try:
+                from diffusion_planner.safety.metrics_logger import get_metrics_logger
+                get_metrics_logger().record_filter_horizon_step(
+                    a_des=a_des,
+                    a_opt=a_opt,
+                    min_gap=step_min_gap,
+                    is_first_horizon_step=(k == 0),
+                )
+            except Exception:
+                pass
+
             # Store controls (steering rate passes through from LQR)
             _ts = time.perf_counter()
             u_hist[0, k, 0] = a_opt
@@ -882,6 +909,11 @@ class LQRTrackerCBF:
         # Store first-step action for action replay controller
         from nuplan.planning.simulation.controller.tracker.action_replay_tracker import set_latest_action
         set_latest_action(u_hist[0, 0])  # [2] (accel, steering_rate)
+
+        # Stash min gap for apply_cbf metrics (optional attribute; read once)
+        self._last_min_separation_m = (
+            None if not np.isfinite(call_min_gap) else float(call_min_gap)
+        )
 
         return x_opt[None], u_hist, global_status
 
