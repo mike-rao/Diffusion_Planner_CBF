@@ -40,6 +40,32 @@ model = PredictionErrorModel(cfg)
 x_pert = model.perturb(x)
 ```
 
+## Wiring into PC-Diffuser
+
+Perturbation is applied inside `LQRTrackerCBF.__call__` **before** selective critical-agent
+selection and the CBF QP, so both see corrupted neighbor futures (ego unchanged).
+
+Enable via Hydra:
+
+```bash
+planner.diffusion_planner.config.cbf.prediction_error_preset=medium
+planner.diffusion_planner.config.cbf.prediction_error_seed=0
+```
+
+or environment variables (override when constructor args are left null):
+
+```bash
+export PC_DIFFUSER_PRED_ERROR=medium
+export PC_DIFFUSER_PRED_ERROR_SEED=0
+```
+
+Vis sweep (PC-Diffuser only, all presets):
+
+```bash
+# from PC-Diffuser repo root, on a GPU node
+bash scripts/run_vis_pc_pred_error_2gpu.sh
+```
+
 ## Tests & visualizations
 
 ```bash

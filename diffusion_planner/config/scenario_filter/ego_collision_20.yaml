@@ -1,0 +1,45 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+# Mid-size subset of full_ego_collision for prediction-error robustness sweeps.
+# Includes the 3 vis_example tokens first, then 17 more from the collision set.
+# Total scenarios: 20
+
+scenario_types: null
+
+scenario_tokens:
+  - "0ebba0e8fbd3528f"
+  - "1c7d81d771715ba6"
+  - "067488f23ef3554a"
+  - "e72fb7eca4b857a6"
+  - "15455c755f3d5f8e"
+  - "8ac5e0919877529a"
+  - "5e0cf44e7e735acb"
+  - "6744a91db9485d20"
+  - "0b23f003881e5a2f"
+  - "2f88c85f16a6567f"
+  - "022fcc82f6d55f46"
+  - "3b6c8de3cfa45f67"
+  - "6badb2820fd251fd"
+  - "82d44a9b699e5a87"
+  - "83a18a11bf9b5baa"
+  - "0ba3bc329f625a87"
+  - "5e22eb66e795588d"
+  - "a7d5055f7958550f"
+  - "d651f6468ef752e1"
+  - "c5b92860ee7a565e"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

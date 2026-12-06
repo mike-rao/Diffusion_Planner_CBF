@@ -22,6 +22,9 @@ diffusion_planner:
       control_neighbors: false
       use_lqr_for_neighbors: false
       nbr_weight: 1.0 # not enabled for now
+      # Neighbor prediction-error presets: zero|low|medium|high (or set PC_DIFFUSER_PRED_ERROR)
+      prediction_error_preset: zero
+      prediction_error_seed: 0
 
     safe_diffuser:
       enabled: false

@@ -17,6 +17,7 @@ try:
 except ImportError:
     frame_buffer = None
 import numpy as np
+import os
 import torch
 import time
 from contextlib import contextmanager
@@ -477,7 +478,9 @@ class LQRTrackerCBF:
         cooperative_nbr=False,
         use_lqr_for_neighbors=False,
         nbr_weight=1.0,
-        shift_ego_cog=True
+        shift_ego_cog=True,
+        prediction_error_preset=None,
+        prediction_error_seed=None,
     ):
         self.dt = dt
         self._wheelbase = wheelbase
@@ -485,6 +488,9 @@ class LQRTrackerCBF:
         self.one_step = one_step
         self.use_lqr_for_neighbors = use_lqr_for_neighbors
         self.collision_history = np.zeros(max_neighbors)
+        # Neighbor prediction-error stress test (None → env / "zero")
+        self.prediction_error_preset = prediction_error_preset
+        self.prediction_error_seed = prediction_error_seed
 
         assert not cooperative_nbr or use_lqr_for_neighbors, \
             "cooperative_nbr requires use_lqr_for_neighbors=True"
@@ -521,6 +527,24 @@ class LQRTrackerCBF:
     # Q. What's the purpose of making this a property instead of just an attribute? 
     def slack_history(self):
         return self._cbf.slack_history
+
+    def _resolve_prediction_error(self):
+        """Return (preset_name, seed). Env vars override constructor/Hydra defaults."""
+        env_preset = os.environ.get("PC_DIFFUSER_PRED_ERROR")
+        if env_preset is not None and env_preset != "":
+            preset = env_preset
+        elif self.prediction_error_preset is not None:
+            preset = self.prediction_error_preset
+        else:
+            preset = "zero"
+        env_seed = os.environ.get("PC_DIFFUSER_PRED_ERROR_SEED")
+        if env_seed is not None and env_seed != "":
+            seed = int(env_seed)
+        elif self.prediction_error_seed is not None:
+            seed = int(self.prediction_error_seed)
+        else:
+            seed = 0
+        return str(preset), int(seed)
 
     def __call__(self, x, v0, nei_sizes=None, reset_collision_history=False, ego_steering_angle=0.0, **kwargs):
         """Track reference trajectories with CBF collision avoidance.
@@ -562,6 +586,13 @@ class LQRTrackerCBF:
 
         if isinstance(x, torch.Tensor):
             x = x.cpu().numpy()
+
+        # Inject neighbor prediction error before critical-agent selection and CBF
+        # so the deterministic filter sees the corrupted futures (ego unchanged).
+        pe_preset, pe_seed = self._resolve_prediction_error()
+        if pe_preset not in ("zero", "", "none", "off"):
+            from diffusion_planner.safety.uncertainty import perturb_neighbor_trajectories
+            x = perturb_neighbor_trajectories(x, pe_preset, seed=pe_seed)
 
         B, P, H, _ = x.shape
         dt = self.dt
@@ -947,6 +978,12 @@ def get_lqr_cbf_tracker(**kwargs):
     global _tracker
     if _tracker is None:
         _tracker = LQRTrackerCBF(**kwargs)
+    else:
+        # Keep singleton, but allow prediction-error settings to refresh
+        if "prediction_error_preset" in kwargs:
+            _tracker.prediction_error_preset = kwargs["prediction_error_preset"]
+        if "prediction_error_seed" in kwargs:
+            _tracker.prediction_error_seed = kwargs["prediction_error_seed"]
     return _tracker
 
 

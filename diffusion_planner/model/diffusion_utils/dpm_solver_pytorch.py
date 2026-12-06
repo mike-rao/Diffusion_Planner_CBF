@@ -532,12 +532,16 @@ class DPM_Solver:
 
         one_step = getattr(self.cfg.cbf, 'lqr_cbf_one_step', False)
         # TODO: Make this cbf_alpha configurable.
+        pe_preset = getattr(self.cfg.cbf, 'prediction_error_preset', None)
+        pe_seed = getattr(self.cfg.cbf, 'prediction_error_seed', None)
         tracker = get_lqr_cbf_tracker(
             dt=0.1, cbf_alpha=0.9, one_step=one_step,
             selective_cbf=self.cfg.cbf.selective_CBF,
             cooperative_nbr=getattr(self.cfg.cbf, 'control_neighbors', False),
             use_lqr_for_neighbors=getattr(self.cfg.cbf, 'use_lqr_for_neighbors', False),
             nbr_weight=getattr(self.cfg.cbf, 'nbr_weight', 1.0),
+            prediction_error_preset=pe_preset,
+            prediction_error_seed=pe_seed,
         )
 
         # Extract v0 from ego + valid neighbors
