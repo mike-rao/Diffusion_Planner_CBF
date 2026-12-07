@@ -1,0 +1,37 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+# Targeted subset for prediction-error failure diagnostics.
+# Includes ego-at-fault collisions under any preset + largest score drops.
+
+scenario_types: null
+
+scenario_tokens:
+  # Collision regressions / always-collide
+  - "0ebba0e8fbd3528f"
+  - "1c7d81d771715ba6"
+  - "5e0cf44e7e735acb"
+  - "6744a91db9485d20"
+  - "6badb2820fd251fd"
+  - "d651f6468ef752e1"
+  # Large score drops without always-colliding at zero
+  - "067488f23ef3554a"
+  - "5e22eb66e795588d"
+  - "15455c755f3d5f8e"
+  - "e72fb7eca4b857a6"
+  - "8ac5e0919877529a"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

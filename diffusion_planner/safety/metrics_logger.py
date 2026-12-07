@@ -141,11 +141,19 @@ class _CallAccum:
     saw_filter: bool = False
     # Filter diagnostics (LQR-CBF / MPC)
     n_critical_agents: Optional[int] = None
+    critical_indices: Optional[List[int]] = None
     slack_steps: int = 0
     solver_failures: int = 0
     constraint_violations: int = 0  # horizon steps with h < 0 (penetration)
     has_accel_loop: bool = False  # True when LQR horizon steps were logged
     has_diagnostics: bool = False
+    # Nearest-neighbor vs selective-CBF selection (robustness taxonomy)
+    nearest_gap_steps: int = 0
+    nearest_not_critical_steps: int = 0
+    gap_neg_noncritical_steps: int = 0
+    nearest_idx_at_min_gap: Optional[int] = None
+    nearest_selected_at_min_gap: Optional[bool] = None
+    min_gap_noncritical_m: float = float("inf")
 
 
 @dataclass
@@ -173,6 +181,11 @@ class _ScenarioAccum:
     slack_steps_sum: int = 0
     solver_failures_sum: int = 0
     constraint_violations_sum: int = 0
+    nearest_gap_steps_sum: int = 0
+    nearest_not_critical_steps_sum: int = 0
+    gap_neg_noncritical_steps_sum: int = 0
+    nearest_miss_calls: int = 0  # calls where min-gap neighbor was not critical
+    min_gap_noncritical_m: float = float("inf")
     call_records: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -239,6 +252,8 @@ class SafetyMetricsLogger:
         is_first_horizon_step: bool = False,
         slack_active: bool = False,
         solver_failed: bool = False,
+        nearest_idx: Optional[int] = None,
+        nearest_is_critical: Optional[bool] = None,
     ):
         """One LQR-CBF (or similar) horizon step."""
         if not self.enabled or self._call is None:
@@ -260,9 +275,22 @@ class SafetyMetricsLogger:
                 if intervened:
                     c.first_step_intervened = True
             if min_gap is not None and np.isfinite(min_gap):
-                c.min_separation_m = min(c.min_separation_m, float(min_gap))
-                if float(min_gap) < 0.0:
+                gap = float(min_gap)
+                if gap < c.min_separation_m:
+                    c.min_separation_m = gap
+                    if nearest_idx is not None:
+                        c.nearest_idx_at_min_gap = int(nearest_idx)
+                        if nearest_is_critical is not None:
+                            c.nearest_selected_at_min_gap = bool(nearest_is_critical)
+                if gap < 0.0:
                     c.constraint_violations += 1
+                    if nearest_is_critical is False:
+                        c.gap_neg_noncritical_steps += 1
+                if nearest_idx is not None:
+                    c.nearest_gap_steps += 1
+                    if nearest_is_critical is False:
+                        c.nearest_not_critical_steps += 1
+                        c.min_gap_noncritical_m = min(c.min_gap_noncritical_m, gap)
             if slack_active:
                 c.slack_steps += 1
             if solver_failed:
@@ -273,6 +301,7 @@ class SafetyMetricsLogger:
         n_critical_agents: Optional[int] = None,
         solver_failed: bool = False,
         slack_used: bool = False,
+        critical_indices: Optional[List[int]] = None,
     ):
         """Call-level diagnostics (e.g. after MPC solve or LQR tracker return)."""
         if not self.enabled or self._call is None:
@@ -283,6 +312,10 @@ class SafetyMetricsLogger:
             c.has_diagnostics = True
             if n_critical_agents is not None:
                 c.n_critical_agents = int(n_critical_agents)
+            if critical_indices is not None:
+                c.critical_indices = [int(i) for i in critical_indices]
+                if c.n_critical_agents is None:
+                    c.n_critical_agents = len(c.critical_indices)
             if solver_failed:
                 c.solver_failures += 1
             if slack_used:
@@ -382,9 +415,31 @@ class SafetyMetricsLogger:
                 constraint_violations = (
                     c.constraint_violations if c.has_accel_loop else None
                 )
+                critical_indices = c.critical_indices
+                nearest_frac_miss = (
+                    (c.nearest_not_critical_steps / c.nearest_gap_steps)
+                    if c.nearest_gap_steps > 0
+                    else None
+                )
+                nearest_idx_at_min = c.nearest_idx_at_min_gap
+                nearest_sel_at_min = c.nearest_selected_at_min_gap
+                gap_neg_noncrit = (
+                    c.gap_neg_noncritical_steps if c.has_accel_loop else None
+                )
+                min_gap_noncrit = (
+                    None
+                    if not np.isfinite(c.min_gap_noncritical_m)
+                    else float(c.min_gap_noncritical_m)
+                )
             else:
                 # No filter, or filter without diagnostics hooks
                 n_crit = slack_steps = solver_failures = constraint_violations = None
+                critical_indices = None
+                nearest_frac_miss = None
+                nearest_idx_at_min = None
+                nearest_sel_at_min = None
+                gap_neg_noncrit = None
+                min_gap_noncrit = None
 
             record = {
                 "type": "planner_call",
@@ -413,9 +468,15 @@ class SafetyMetricsLogger:
                 "runtime_filter_s": filter_s,
                 # Filter diagnostics
                 "n_critical_agents": n_crit,
+                "critical_indices": critical_indices,
                 "slack_steps": slack_steps,
                 "solver_failures": solver_failures,
                 "constraint_violations": constraint_violations,
+                "nearest_not_critical_frac": nearest_frac_miss,
+                "nearest_idx_at_min_gap": nearest_idx_at_min,
+                "nearest_selected_at_min_gap": nearest_sel_at_min,
+                "gap_neg_noncritical_steps": gap_neg_noncrit,
+                "min_gap_noncritical_m": min_gap_noncrit,
             }
             self._append_jsonl(self._calls_path, record)
 
@@ -454,6 +515,16 @@ class SafetyMetricsLogger:
                     s.solver_failures_sum += solver_failures
                 if constraint_violations is not None:
                     s.constraint_violations_sum += constraint_violations
+                if c.nearest_gap_steps > 0:
+                    s.nearest_gap_steps_sum += c.nearest_gap_steps
+                    s.nearest_not_critical_steps_sum += c.nearest_not_critical_steps
+                s.gap_neg_noncritical_steps_sum += c.gap_neg_noncritical_steps
+                if nearest_sel_at_min is False:
+                    s.nearest_miss_calls += 1
+                if min_gap_noncrit is not None:
+                    s.min_gap_noncritical_m = min(
+                        s.min_gap_noncritical_m, min_gap_noncrit
+                    )
 
             s.call_records.append(record)
             self._sim_step += 1
@@ -523,6 +594,22 @@ class SafetyMetricsLogger:
             "solver_failures_sum": s.solver_failures_sum if has_filter else None,
             "constraint_violations_sum": (
                 s.constraint_violations_sum if has_accel else None
+            ),
+            "nearest_not_critical_frac": (
+                s.nearest_not_critical_steps_sum / s.nearest_gap_steps_sum
+                if s.nearest_gap_steps_sum > 0
+                else None
+            ),
+            "nearest_miss_call_rate": (
+                s.nearest_miss_calls / s.n_filter_calls if has_filter else None
+            ),
+            "gap_neg_noncritical_steps_sum": (
+                s.gap_neg_noncritical_steps_sum if has_accel else None
+            ),
+            "min_gap_noncritical_m": (
+                None
+                if not np.isfinite(s.min_gap_noncritical_m)
+                else float(s.min_gap_noncritical_m)
             ),
         }
         self._append_jsonl(self._summary_path, summary)

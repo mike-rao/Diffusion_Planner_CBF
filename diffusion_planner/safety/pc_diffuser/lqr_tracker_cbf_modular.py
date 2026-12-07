@@ -833,6 +833,8 @@ class LQRTrackerCBF:
 
             # Metrics: intervention, correction magnitude, clearance, slack, solver
             step_min_gap = None
+            nearest_idx = None
+            nearest_is_critical = None
             if neighbors_current:
                 gaps = []
                 for nx, ny, nh, nhs, nr in neighbors_current:
@@ -840,7 +842,10 @@ class LQRTrackerCBF:
                         ego_x, ego_y, ego_heading, ego_v, nx, ny, nh, nhs, nr
                     ))
                 if gaps:
-                    step_min_gap = float(min(gaps))
+                    nearest_idx = int(np.argmin(gaps))
+                    step_min_gap = float(gaps[nearest_idx])
+                    if will_collide is not None and nearest_idx < len(will_collide):
+                        nearest_is_critical = bool(will_collide[nearest_idx])
                     if step_min_gap < call_min_gap:
                         call_min_gap = step_min_gap
             try:
@@ -852,6 +857,8 @@ class LQRTrackerCBF:
                     is_first_horizon_step=(k == 0),
                     slack_active=(n_slack > 0),
                     solver_failed=solver_failed,
+                    nearest_idx=nearest_idx,
+                    nearest_is_critical=nearest_is_critical,
                 )
             except Exception:
                 pass
@@ -953,13 +960,20 @@ class LQRTrackerCBF:
         n_critical = (
             int(np.sum(will_collide)) if will_collide is not None else None
         )
+        critical_indices = (
+            np.flatnonzero(will_collide).astype(int).tolist()
+            if will_collide is not None
+            else None
+        )
         self._last_n_critical_agents = n_critical
+        self._last_critical_indices = critical_indices
         self._last_solver_failures = n_solver_failures
         self._last_slack_steps = int(n_slack_total)
         try:
             from diffusion_planner.safety.metrics_logger import get_metrics_logger
             get_metrics_logger().record_filter_diagnostics(
                 n_critical_agents=n_critical,
+                critical_indices=critical_indices,
             )
         except Exception:
             pass
